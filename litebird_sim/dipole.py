@@ -5,7 +5,10 @@ from typing import cast
 from numba import njit, prange
 import numpy as np
 
+from .hwp import HWP
+from .hwp_non_ideal import NonIdealHWP
 from .maps_and_harmonics import SphericalHarmonics
+from .mueller_convolver import effective_beam_harmonics
 from .observations import Observation
 from .spacecraft import SpacecraftPositionAndVelocity
 from .observation_utilities import (
@@ -18,6 +21,7 @@ from .observation_utilities import (
 
 # Updated imports to match the new constants.py structure
 from .constants import C_LIGHT_KM_OVER_S, H_OVER_K_B, T_CMB_K
+from .utilities import cos_sin
 
 
 # We use a IntEnum class so that comparisons are much faster than with strings
@@ -143,7 +147,8 @@ class BeamSParams:
         beam_alm:
             :class:`SphericalHarmonics` object containing beam alms ``B_{\ell m}``.
             If a polarized object (``nstokes=3``) is provided, only the
-            temperature component is used.
+            temperature component is used; for a detector behind a non-ideal
+            HWP, use :meth:`HWPBeamSParams.from_beam_alm`.
 
         Returns
         -------
@@ -304,6 +309,73 @@ class BeamSParams:
         s_ten[2, 2, 2] = s_zzz
 
         return cls(s_vec=s_vec, s_mat=s_mat, s_ten=s_ten)
+
+
+# The effective beams of a detector behind a HWP need |m| ≤ 3 (ℓ ≤ 3) in output;
+# their I → P coupling g±_m comes from the polarized beam at m ∓ 2, i.e. |m| ≤ 5
+_HWP_BEAM_MMAX = 5
+
+
+@dataclass
+class HWPBeamSParams:
+    r"""Beam S-parameters of a detector behind a non-ideal HWP.
+
+    The effective beam of a detector behind a HWP with Mueller matrix
+    :math:`M` at angle :math:`\alpha` is
+    :math:`B_0 + B_1\cos 2\alpha + B_2\sin 2\alpha + B_3\cos 4\alpha + B_4\sin 4\alpha`,
+    as in :class:`.MuellerConvolver`. The fields are the
+    :class:`BeamSParams` fields of the temperature component of the five beams
+    :math:`B_k`, stacked in this order along the first axis (shapes
+    ``(5, 3)``, ``(5, 3, 3)``, ``(5, 3, 3, 3)``). The convolved dipole is the
+    same combination of the dipoles convolved with each :math:`B_k`.
+    """
+
+    s_vec: np.ndarray
+    s_mat: np.ndarray
+    s_ten: np.ndarray
+
+    @classmethod
+    def from_beam_alm(
+        cls, beam_alm: SphericalHarmonics, mueller: np.ndarray, nthreads: int = 1
+    ) -> "HWPBeamSParams":
+        """Compute the S-parameters of the effective beams.
+
+        Parameters
+        ----------
+        beam_alm:
+            Beam alms in the beam frame, normalised as in
+            :meth:`BeamSParams.from_beam_alm`. The 2f leakage of the dipole
+            through ``M_QI`` and ``M_UI`` needs the polarized components
+            (``nstokes=3``): a temperature-only beam is a detector that is not
+            sensitive to polarization, which sees only the ``M_II`` scaling.
+        mueller:
+            4×4 Mueller matrix of the HWP.
+        nthreads:
+            Number of threads of the spherical harmonic transforms.
+        """
+        # All the multipoles of the polarized beam enter the exact I → P coupling
+        # at ℓ ≤ 3, but only |m| ≤ _HWP_BEAM_MMAX; effective_beam_harmonics needs
+        # mmax + 4 ≤ lmax, and ℓ ≤ 3 must be exact (ell_shift_min = 4)
+        beam_mmax = beam_alm.mmax if beam_alm.mmax is not None else beam_alm.lmax
+        mmax = min(beam_mmax, _HWP_BEAM_MMAX)
+        lmax = max(beam_alm.lmax, mmax + 4)
+        blm = beam_alm.resize_alm(lmax, mmax, inplace=False)
+        effective = effective_beam_harmonics(
+            blm.values, mueller, lmax, mmax, ell_shift_min=4, nthreads=nthreads
+        )
+
+        terms = [
+            BeamSParams.from_beam_alm(
+                SphericalHarmonics(values=effective[k, 0:1], lmax=lmax, mmax=mmax + 4)
+            )
+            for k in range(5)
+        ]
+        return cls(
+            *(
+                np.stack([getattr(t, f) for t in terms])
+                for f in ("s_vec", "s_mat", "s_ten")
+            )
+        )
 
 
 @njit
@@ -545,11 +617,20 @@ def compute_dipole_for_one_sample_convolved(
     (obtained by rotating v_km_s with (theta, phi, psi)), and the
     S-parameters are the beam-weighted integrals stored in s_vec / s_mat / s_ten.
     """
-    vx, vy, vz = _rotate_velocity_to_beam_frame(theta, phi, psi, v_km_s)
-    bx = vx / C_LIGHT_KM_OVER_S
-    by = vy / C_LIGHT_KM_OVER_S
-    bz = vz / C_LIGHT_KM_OVER_S
+    bx, by, bz = _beta_in_beam_frame(theta, phi, psi, v_km_s)
+    return t_cmb_k * _contract_moments(bx, by, bz, q_x, r_x, s_vec, s_mat, s_ten)
 
+
+@njit
+def _beta_in_beam_frame(theta, phi, psi, v_km_s):
+    """The velocity divided by c, in the beam frame"""
+    vx, vy, vz = _rotate_velocity_to_beam_frame(theta, phi, psi, v_km_s)
+    return vx / C_LIGHT_KM_OVER_S, vy / C_LIGHT_KM_OVER_S, vz / C_LIGHT_KM_OVER_S
+
+
+@njit
+def _contract_moments(bx, by, bz, q_x, r_x, s_vec, s_mat, s_ten):
+    """``S_i β_i + q(x) S_ij β_i β_j + r(x) S_ijk β_i β_j β_k``"""
     # Dipole term: S_i β_i
     dipole = s_vec[0] * bx + s_vec[1] * by + s_vec[2] * bz
 
@@ -557,21 +638,21 @@ def compute_dipole_for_one_sample_convolved(
     b = (bx, by, bz)
 
     if q_x == 0.0:
-        return t_cmb_k * dipole
+        return dipole
     else:
         quadrupole = 0.0
         for i in range(3):
             for j in range(3):
                 quadrupole += s_mat[i, j] * b[i] * b[j]
         if r_x == 0.0:
-            return t_cmb_k * (dipole + q_x * quadrupole)
+            return dipole + q_x * quadrupole
         else:
             octupole = 0.0
             for i in range(3):
                 for j in range(3):
                     for k in range(3):
                         octupole += s_ten[i, j, k] * b[i] * b[j] * b[k]
-            return t_cmb_k * (dipole + q_x * quadrupole + r_x * octupole)
+            return dipole + q_x * quadrupole + r_x * octupole
 
 
 @njit(parallel=True)
@@ -650,6 +731,61 @@ def add_dipole_for_one_detector(
             )
 
 
+@njit
+def _convolved_q_r(dipole_type, nu_hz, t_cmb_k):
+    """The coefficients q(x), r(x) of the moment expansion for ``dipole_type``"""
+    x = H_OVER_K_B * nu_hz / t_cmb_k
+
+    if dipole_type == DipoleType.LINEAR:
+        return 0.0, 0.0
+    elif dipole_type == DipoleType.QUADRATIC_EXACT:
+        return 1.0, 0.0
+    elif dipole_type == DipoleType.CUBIC_EXACT:
+        return 1.0, 1.0
+    elif dipole_type == DipoleType.QUADRATIC_FROM_LIN_T:
+        return _compute_q_x(x), 0.0
+    elif dipole_type == DipoleType.CUBIC_FROM_LIN_T:
+        return _compute_q_x(x), _compute_r_x(x)
+    else:
+        raise ValueError("Dipole type not supported under beam convolution")
+
+
+@njit(parallel=True)
+def add_dipole_for_one_detector_convolved_hwp(
+    tod_det,
+    theta_phi_psi_det,
+    velocity,
+    t_cmb_k,
+    nu_hz,
+    dipole_type: DipoleType,
+    hwp_angle,
+    s_vec,
+    s_mat,
+    s_ten,
+):
+    """Beam-convolved dipole behind a non-ideal HWP: the S-parameters
+    (stacked as in :class:`HWPBeamSParams`) are the five terms
+    1, cos 2α, sin 2α, cos 4α, sin 4α of the effective beam"""
+    q_x, r_x = _convolved_q_r(dipole_type, nu_hz, t_cmb_k)
+
+    for i in prange(len(tod_det)):
+        bx, by, bz = _beta_in_beam_frame(
+            theta_phi_psi_det[i, 0],
+            theta_phi_psi_det[i, 1],
+            theta_phi_psi_det[i, 2],
+            velocity[i],
+        )
+        co2, si2 = cos_sin(2 * hwp_angle[i])
+        co4, si4 = cos_sin(4 * hwp_angle[i])
+        weights = (1.0, co2, si2, co4, si4)
+        total = 0.0
+        for k in range(5):
+            total += weights[k] * _contract_moments(
+                bx, by, bz, q_x, r_x, s_vec[k], s_mat[k], s_ten[k]
+            )
+        tod_det[i] += t_cmb_k * total
+
+
 @njit(parallel=True)
 def add_dipole_for_one_detector_convolved(
     tod_det,
@@ -662,25 +798,7 @@ def add_dipole_for_one_detector_convolved(
     s_mat,
     s_ten,
 ):
-    x = H_OVER_K_B * nu_hz / t_cmb_k
-
-    if dipole_type == DipoleType.LINEAR:
-        q_x = 0.0
-        r_x = 0.0
-    elif dipole_type == DipoleType.QUADRATIC_EXACT:
-        q_x = 1.0
-        r_x = 0.0
-    elif dipole_type == DipoleType.CUBIC_EXACT:
-        q_x = 1.0
-        r_x = 1.0
-    elif dipole_type == DipoleType.QUADRATIC_FROM_LIN_T:
-        q_x = _compute_q_x(x)
-        r_x = 0.0
-    elif dipole_type == DipoleType.CUBIC_FROM_LIN_T:
-        q_x = _compute_q_x(x)
-        r_x = _compute_r_x(x)
-    else:
-        raise ValueError("Dipole type not supported under beam convolution")
+    q_x, r_x = _convolved_q_r(dipole_type, nu_hz, t_cmb_k)
 
     for i in prange(len(tod_det)):  # type: ignore[not-iterable]
         tod_det[i] += compute_dipole_for_one_sample_convolved(
@@ -695,6 +813,25 @@ def add_dipole_for_one_detector_convolved(
             s_mat=s_mat,
             s_ten=s_ten,
         )
+
+
+@njit(parallel=True)
+def _add_hwp_modulated_dipole(
+    tod_det, dipole_det, hwp_angle, mueller, pol_angle_rad, pol_efficiency
+):
+    """Add the pencil-beam dipole seen through a HWP to the TOD.
+
+    From the bolometric equation of
+    :func:`.scan_map_generic_hwp_for_one_detector` with Q = U = 0:
+    ``M_II + cos 2α (p_Q M_QI + p_U M_UI) + sin 2α (p_U M_QI - p_Q M_UI)``,
+    with ``(p_Q, p_U) = η (cos 2θ, sin 2θ)``."""
+    p_q = pol_efficiency * np.cos(2 * pol_angle_rad)
+    p_u = pol_efficiency * np.sin(2 * pol_angle_rad)
+    m_cos = p_q * mueller[1, 0] + p_u * mueller[2, 0]
+    m_sin = p_u * mueller[1, 0] - p_q * mueller[2, 0]
+    for i in prange(len(tod_det)):
+        co, si = cos_sin(2 * hwp_angle[i])
+        tod_det[i] += (mueller[0, 0] + m_cos * co + m_sin * si) * dipole_det[i]
 
 
 def _detector_pointings(pointings, detector_idx: int, pointings_dtype):
@@ -715,7 +852,17 @@ def add_dipole(
     dipole_type: DipoleType,
     pointings_dtype=np.float64,
     input_detector_names: list[str] | str | None = None,
-    s_params: (BeamSParams | dict[str, BeamSParams] | None) = None,
+    s_params: (
+        BeamSParams
+        | HWPBeamSParams
+        | dict[str, BeamSParams]
+        | dict[str, HWPBeamSParams]
+        | None
+    ) = None,
+    hwp_angle: np.ndarray | None = None,
+    mueller_hwp: np.ndarray | None = None,
+    pol_angle_rad: np.ndarray | None = None,
+    pol_efficiency: np.ndarray | None = None,
 ):
     """Add the CMB dipole contribution to time-ordered data (TOD).
 
@@ -754,14 +901,48 @@ def add_dipole(
         Keys of ``s_params`` to use for each detector (one per detector),
         required when ``s_params`` is a dictionary.
     s_params:
-        Beam S-parameters (:class:`BeamSParams`). When given, the dipole is
-        beam-convolved by moment expansion. Pass a single :class:`BeamSParams`
-        to use the same beam for all detectors, or a dictionary for
-        per-detector beams, looked up with ``input_detector_names``.
+        Beam S-parameters (:class:`BeamSParams`, or :class:`HWPBeamSParams`
+        for a detector behind a non-ideal HWP, which needs ``hwp_angle``).
+        When given, the dipole is beam-convolved by moment expansion. Pass a
+        single object to use the same beam for all detectors, or a
+        dictionary for per-detector beams, looked up with
+        ``input_detector_names``.
         If ``None`` (default), the pencil-beam dipole is computed.
+    hwp_angle:
+        HWP angle in radians, one per sample. If ``None`` and ``pointings``
+        is an :class:`.ObservationPointings`, it is taken from it.
+    mueller_hwp:
+        Mueller matrices of a non-ideal HWP, shape ``(n_det, 4, 4)``, for the
+        pencil-beam dipole. The dipole is modulated as in
+        :func:`.scan_map_in_observations` for an unpolarized sky: a scaling
+        ``M_II`` and a 2f leakage through ``M_QI`` and ``M_UI``. Requires
+        ``hwp_angle``, ``pol_angle_rad`` and ``pol_efficiency``. If ``None``
+        (default), the HWP is ideal or absent and does not affect the dipole.
+    pol_angle_rad:
+        Polarization angle of each detector, in radians (with ``mueller_hwp``).
+    pol_efficiency:
+        Polarization efficiency of each detector (with ``mueller_hwp``).
     """
 
     n_detectors = tod.shape[0]
+
+    if hwp_angle is None and isinstance(pointings, ObservationPointings):
+        hwp_angle = pointings.hwp_angle
+
+    if mueller_hwp is not None:
+        if s_params is not None:
+            raise ValueError(
+                "mueller_hwp is for the pencil-beam dipole: with beam convolution, "
+                "the HWP enters through the S-parameters"
+            )
+        for name, value in (
+            ("hwp_angle", hwp_angle),
+            ("pol_angle_rad", pol_angle_rad),
+            ("pol_efficiency", pol_efficiency),
+        ):
+            if value is None:
+                raise ValueError(f"{name} is required with mueller_hwp")
+        assert len(mueller_hwp) == n_detectors
 
     if type(pointings) is np.ndarray:
         assert tod.shape == pointings.shape[0:2]
@@ -779,14 +960,15 @@ def add_dipole(
         )
 
     if s_params is not None:
-        if isinstance(s_params, dict):
-            assert all(isinstance(v, BeamSParams) for v in s_params.values())
+        values = s_params.values() if isinstance(s_params, dict) else [s_params]
+        assert all(isinstance(v, (BeamSParams, HWPBeamSParams)) for v in values)
+        if hwp_angle is None and any(isinstance(v, HWPBeamSParams) for v in values):
+            raise ValueError("hwp_angle is required with HWPBeamSParams")
 
+        if isinstance(s_params, dict):
             assert isinstance(input_detector_names, list)
             assert len(input_detector_names) == n_detectors
             assert all(isinstance(v, str) for v in input_detector_names)
-        else:
-            assert isinstance(s_params, BeamSParams)
 
     for detector_idx in range(n_detectors):
         nu_hz = frequency_ghz[detector_idx] * 1e9  # freq in GHz
@@ -794,55 +976,86 @@ def add_dipole(
         if s_params is not None:
             # Beam-convolved (moment-expansion) path: needs the ψ column.
             if isinstance(s_params, dict):
-                assert all(isinstance(v, BeamSParams) for v in s_params.values())
-
-                s_params_dict = cast(dict[str, BeamSParams], s_params)
                 det_names = cast(list[str], input_detector_names)
+                s_params_dict = cast(dict[str, BeamSParams | HWPBeamSParams], s_params)
                 sp = s_params_dict.get(det_names[detector_idx])
                 if sp is None:
                     raise ValueError(
                         f"s_params dictionary missing key for detector {detector_idx}"
                     )
             else:
-                assert isinstance(s_params, BeamSParams)
                 sp = s_params
 
             theta_phi_psi_det = _detector_pointings(
                 pointings, detector_idx, pointings_dtype
             )[:, 0:3]
 
-            add_dipole_for_one_detector_convolved(
-                tod_det=tod[detector_idx],
-                theta_phi_psi_det=theta_phi_psi_det,
-                velocity=velocity,
-                t_cmb_k=t_cmb_k,
-                nu_hz=nu_hz,
-                dipole_type=dipole_type,
-                s_vec=sp.s_vec,
-                s_mat=sp.s_mat,
-                s_ten=sp.s_ten,
-            )
+            tod_det = tod[detector_idx]
+            if isinstance(sp, HWPBeamSParams):
+                add_dipole_for_one_detector_convolved_hwp(
+                    tod_det,
+                    theta_phi_psi_det,
+                    velocity,
+                    t_cmb_k,
+                    nu_hz,
+                    dipole_type,
+                    hwp_angle,
+                    sp.s_vec,
+                    sp.s_mat,
+                    sp.s_ten,
+                )
+            else:
+                add_dipole_for_one_detector_convolved(
+                    tod_det,
+                    theta_phi_psi_det,
+                    velocity,
+                    t_cmb_k,
+                    nu_hz,
+                    dipole_type,
+                    sp.s_vec,
+                    sp.s_mat,
+                    sp.s_ten,
+                )
         else:
             # Standard (non-convolved) dipole calculation
             theta_phi_det = _detector_pointings(
                 pointings, detector_idx, pointings_dtype
             )[:, 0:2]
 
+            # With a non-ideal HWP, the dipole is modulated before adding it
+            target = (
+                tod[detector_idx]
+                if mueller_hwp is None
+                else np.zeros_like(tod[detector_idx])
+            )
             add_dipole_for_one_detector(
-                tod_det=tod[detector_idx],
+                tod_det=target,
                 theta_phi_det=theta_phi_det,
                 velocity=velocity,
                 t_cmb_k=t_cmb_k,
                 nu_hz=nu_hz,
                 dipole_type=dipole_type,
             )
+            if mueller_hwp is not None:
+                assert hwp_angle is not None
+                assert pol_angle_rad is not None and pol_efficiency is not None
+                _add_hwp_modulated_dipole(
+                    tod[detector_idx],
+                    target,
+                    hwp_angle,
+                    mueller_hwp[detector_idx],
+                    pol_angle_rad[detector_idx],
+                    pol_efficiency[detector_idx],
+                )
 
 
-def _beam_s_params(observation: Observation, beam_alms):
+def _beam_s_params(observation: Observation, beam_alms, non_ideal_hwp: bool):
     """The names of the beams of the detectors of `observation` (None if
     there is one beam) and their :class:`.BeamSParams`.
 
-    The beams are `beam_alms` if given, otherwise ``observation.blms``."""
+    The beams are `beam_alms` if given, otherwise ``observation.blms``. With a
+    non-ideal HWP, the S-parameters are :class:`.HWPBeamSParams`, one per
+    detector (the Mueller matrices are per detector), keyed by its index."""
     if beam_alms is None:
         try:
             beam_alms = observation.blms
@@ -855,6 +1068,18 @@ def _beam_s_params(observation: Observation, beam_alms):
             raise AttributeError(msg)
 
     names = _detector_keys(observation, beam_alms, "beam")
+    if non_ideal_hwp:
+        s_params = {
+            str(idx): HWPBeamSParams.from_beam_alm(
+                cast(SphericalHarmonics, beam_alms)
+                if names is None
+                else cast(dict[str, SphericalHarmonics], beam_alms)[names[idx]],
+                mueller,
+            )
+            for idx, mueller in enumerate(observation.mueller_hwp)
+        }
+        return list(s_params), s_params
+
     if names is None:
         assert isinstance(beam_alms, SphericalHarmonics), "Invalid blms format."
         return None, BeamSParams.from_beam_alm(beam_alms)
@@ -876,6 +1101,7 @@ def add_dipole_to_observations(
     pointings_dtype=np.float64,
     apply_convolution: bool = False,
     beam_alms: (SphericalHarmonics | dict[str, SphericalHarmonics] | None) = None,
+    hwp: HWP | None = None,
 ):
     """Add the CMB dipole signal to the time-ordered data (TOD) stored
     in one or more `Observation` objects.
@@ -921,25 +1147,55 @@ def add_dipole_to_observations(
         attempts to retrieve from observation.blms. If a dictionary, its
         keys should correspond to detector or channel names (consistent
         with :func:`.add_convolved_sky`).
+    hwp : HWP | None, default=None
+        The HWP; if None, the HWP of each observation (``observation.hwp``).
+        With a :class:`.NonIdealHWP`, the dipole goes through the Mueller
+        matrices ``mueller_hwp`` of the detectors at the HWP angle: the
+        pencil-beam dipole needs also ``pol_angle_rad`` and
+        ``pol_efficiency``, the convolved one uses the polarized components of
+        the beams (see :class:`.HWPBeamSParams`). An ideal HWP does not
+        affect the dipole.
     """
     # The velocity is in Ecliptic coordinates, like the default pointings
     obs_pointings = observation_pointings(
-        observations, pointings=pointings, pointings_dtype=pointings_dtype
+        observations, pointings=pointings, hwp=hwp, pointings_dtype=pointings_dtype
     )
     obs_list = [cur_obs for cur_obs, _ in obs_pointings]
-    _check_detector_fields(
-        obs_list, [] if frequency_ghz is not None else ["bandcenter_ghz"], component
-    )
+
+    def non_ideal_hwp(cur_obs: Observation) -> bool:
+        return isinstance(hwp if hwp is not None else cur_obs.hwp, NonIdealHWP)
+
+    # mueller_hwp is needed only for a non-ideal HWP: None means no HWP
+    def required_fields(cur_obs: Observation) -> list[str]:
+        fields = [] if frequency_ghz is not None else ["bandcenter_ghz"]
+        if non_ideal_hwp(cur_obs):
+            fields.append("mueller_hwp")
+            if not apply_convolution:
+                fields += ["pol_angle_rad", "pol_efficiency"]
+        return fields
+
+    _check_detector_fields(obs_list, required_fields, component)
 
     # The beams of all the observations, before modifying any TOD
     beams = [
-        _beam_s_params(cur_obs, beam_alms) if apply_convolution else (None, None)
+        _beam_s_params(cur_obs, beam_alms, non_ideal_hwp(cur_obs))
+        if apply_convolution
+        else (None, None)
         for cur_obs in obs_list
     ]
 
     for (cur_obs, cur_ptg), (input_detector_names, cur_s_params) in zip(
         obs_pointings, beams
     ):
+        pencil_hwp = (
+            dict(
+                mueller_hwp=cur_obs.mueller_hwp,
+                pol_angle_rad=cur_obs.pol_angle_rad,
+                pol_efficiency=cur_obs.pol_efficiency,
+            )
+            if non_ideal_hwp(cur_obs) and not apply_convolution
+            else {}
+        )
         tod = _get_tod_component(cur_obs, component)
 
         # Alas, this allocates memory for the velocity vector! At the moment it is the
@@ -967,4 +1223,6 @@ def add_dipole_to_observations(
             pointings_dtype=pointings_dtype,
             input_detector_names=input_detector_names,
             s_params=cur_s_params,
+            hwp_angle=cur_ptg.hwp_angle if non_ideal_hwp(cur_obs) else None,
+            **pencil_hwp,
         )

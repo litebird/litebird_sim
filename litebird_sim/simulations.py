@@ -2123,6 +2123,7 @@ class Simulation:
             pointings_dtype=pointings_dtype,
             apply_convolution=apply_convolution,
             beam_alms=beam_alms,
+            hwp=self.hwp,
         )
 
         if append_to_report and self.mpi_comm.rank == 0:

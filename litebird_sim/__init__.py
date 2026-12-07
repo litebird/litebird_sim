@@ -72,6 +72,7 @@ from .dipole import (
     add_dipole,
     add_dipole_to_observations,
     BeamSParams,
+    HWPBeamSParams,
     DipoleType,
 )
 from .distribute import distribute_evenly, distribute_optimally
@@ -448,6 +449,7 @@ __all__ = [
     "add_dipole",
     "add_dipole_to_observations",
     "BeamSParams",
+    "HWPBeamSParams",
     "DipoleType",
     # coordinates.py
     "DEFAULT_COORDINATE_SYSTEM",
