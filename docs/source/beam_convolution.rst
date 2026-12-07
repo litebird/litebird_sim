@@ -132,6 +132,16 @@ The HWP effect can be incorporated via pointing data (see :ref:`scanning-strateg
 or by using the `hwp` argument. The polarization angles of 
 detectors are derived from the observation attributes.
 
+With a non-ideal HWP, the convolution is done by :class:`.MuellerConvolver`,
+which combines the beam and the Mueller matrix of the HWP into effective beams.
+The elements M_IQ, M_IU, M_VQ, M_VU of the Mueller matrix couple the spin-2
+(polarized) beam to the spin-0 (T, V) effective beams. This coupling is computed
+exactly for ℓ < `ell_shift_min` and with the m-shift approximation, accurate for
+narrow beams, above. The default `ell_shift_min = 2` captures the leakage of the
+sky monopole and dipole into polarization; `ell_shift_min = lmax + 1` makes the
+T and V effective beams fully exact. The P effective beams always use the m-shift.
+:func:`.add_convolved_sky` uses the default value.
+
 The option `nside_centering=NSIDE` shifts the detector pointings to the centers of the 
 corresponding HEALPix pixels at the given `NSIDE` resolution. This option is useful for 
 debugging and for reducing sub-pixel effects.  
@@ -406,3 +416,6 @@ API reference
 
 .. automodule:: litebird_sim.grasp2alm
     :members:
+
+.. automodule:: litebird_sim.mueller_convolver
+    :members: MuellerConvolver
