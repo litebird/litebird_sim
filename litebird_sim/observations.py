@@ -1084,11 +1084,6 @@ class Observation:
             )
 
         elif isinstance(hwp, NonIdealHWP):
-            if not hwp.harmonic_expansion:
-                assert all(len(d) == 1 for d in self.mueller_hwp), (
-                    "harmonic_expansion is set to False but more than one more matrix exists in at least one detector."
-                )
-
             if hwp.calculus is HWPFormalism.JONES:
                 assert all(d is not None for d in self.jones_hwp), (
                     "Jones formalism was selected but at least one detector does not have jones_hwp attribute."
@@ -1105,6 +1100,10 @@ class Observation:
                 if hwp.harmonic_expansion:
                     assert all(len(d) >= 3 for d in self.mueller_hwp), (
                         "harmonic_expansion is set to True but at least one detector has less then 3 mueller matrices."
+                    )
+                else:
+                    assert all(np.shape(d) == (4, 4) for d in self.mueller_hwp), (
+                        "harmonic_expansion is set to False but the mueller_hwp of at least one detector is not a 4x4 matrix."
                     )
 
         self.hwp = hwp
