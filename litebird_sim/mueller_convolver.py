@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import ducc0
 import numpy as np
 
-__all__ = ["MuellerConvolver"]
+__all__ = ["MuellerConvolver", "effective_beam_harmonics"]
 
 
 def nalm(lmax: int, mmax: int) -> int:
@@ -243,8 +243,9 @@ class MuellerConvolver:
                 )
             )
 
+    @staticmethod
     def _mueller_tc_prep(
-        self, blm: np.ndarray, mueller: np.ndarray, lmax: int, mmax: int,
+        blm: np.ndarray, mueller: np.ndarray, lmax: int, mmax: int,
         ell_shift_min: int = 2, nthreads: int = 1,
     ) -> np.ndarray:
         """
@@ -318,7 +319,7 @@ class MuellerConvolver:
         nbeam = 5
         # The output needs to be flattened back to HEALPix-like format
         # but extended to mmax + 4
-        res = np.zeros((nbeam, ncomp, nalm(lmax, mmax + 4)), dtype=self._ctype)
+        res = np.zeros((nbeam, ncomp, nalm(lmax, mmax + 4)), dtype=np.complex128)
 
         for ibeam in range(nbeam):
             alpha = ibeam * np.pi / nbeam
@@ -413,7 +414,8 @@ class MuellerConvolver:
     # "Fourier transform" the blm at different alpha to obtain
     # blm(alpha) = out[0] + cos(2*alpha)*out[1] + sin(2*alpha)*out[2]
     #                     + cos(4*alpha)*out[3] + sin(4*alpha)*out[4]
-    def _pseudo_fft(self, inp: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def _pseudo_fft(inp: np.ndarray) -> np.ndarray:
         out = np.zeros_like(inp)
         
         # Coefficients
@@ -487,3 +489,20 @@ class MuellerConvolver:
             res += np.sin(4*alpha) * self._inter[4].interpol(ptg)[0]
             
         return res
+
+
+def effective_beam_harmonics(
+    blm: np.ndarray, mueller: np.ndarray, lmax: int, mmax: int,
+    ell_shift_min: int = 2, nthreads: int = 1,
+) -> np.ndarray:
+    """Effective beams of a detector behind a HWP with Mueller matrix ``mueller``.
+
+    Returns the harmonic coefficients ``out`` (shape (5, ncomp, nalm(lmax, mmax + 4)),
+    complex128) such that the effective beam at HWP angle alpha is
+    ``out[0] + cos(2 alpha) out[1] + sin(2 alpha) out[2] + cos(4 alpha) out[3]
+    + sin(4 alpha) out[4]``; these are the beams used by :class:`MuellerConvolver`.
+    Requires ``mmax + 4 <= lmax``.
+    """
+    return MuellerConvolver._pseudo_fft(
+        MuellerConvolver._mueller_tc_prep(blm, mueller, lmax, mmax, ell_shift_min, nthreads)
+    )

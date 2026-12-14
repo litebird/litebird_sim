@@ -56,9 +56,7 @@ def _make_simulation(
             calculus=lbs.HWPFormalism.MUELLER,
         )
         for obs in sim.observations:
-            obs.mueller_hwp = np.array(
-                [{"0f": np.diag([1.0, 1.0, -1.0, -1.0])}], dtype=object
-            )
+            obs.mueller_hwp = np.array([np.diag([1.0, 1.0, -1.0, -1.0])])
     else:
         hwp = lbs.IdealHWP(ang_speed_radpsec=0.73, start_angle_rad=0.37)
     sim.set_hwp(hwp)

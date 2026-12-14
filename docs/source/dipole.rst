@@ -363,6 +363,46 @@ sidelobes will have :math:`S_z < 1` and :math:`S_{xx} = S_{yy} > 0`,
 which suppresses the dipole amplitude and introduces a small
 pointing-independent offset (from :math:`S_{ij}\beta_i\beta_j`).
 
+Dipole and non-ideal HWP
+------------------------
+
+An ideal HWP does not affect the dipole, which is unpolarized. A non-ideal
+HWP with Mueller matrix :math:`M` scales it by :math:`M_{II}` and leaks it
+into polarization through :math:`M_{QI}` and :math:`M_{UI}`, which the
+polarizer turns into a signal modulated at 2f.
+:func:`.add_dipole_to_observations` and :meth:`.Simulation.add_dipole`
+include both effects when the HWP (the ``hwp`` argument, or the HWP of the
+observation) is a :class:`.NonIdealHWP`, taking ``mueller_hwp`` from the
+detectors and the HWP angle from the pointings.
+
+For the pencil-beam dipole :math:`D`, the bolometric equation of
+:func:`.scan_map_in_observations` with :math:`Q = U = 0` gives
+
+.. math::
+
+   d = \left[M_{II} + \cos 2\alpha\,(p_Q M_{QI} + p_U M_{UI})
+       + \sin 2\alpha\,(p_U M_{QI} - p_Q M_{UI})\right] D,
+
+with :math:`(p_Q, p_U) = \eta\,(\cos 2\theta, \sin 2\theta)`, where
+:math:`\theta` is the polarization angle and :math:`\eta` the polarization
+efficiency of the detector. It holds for every :class:`.DipoleType`. For
+:func:`.add_dipole`, pass ``hwp_angle``, ``mueller_hwp``,
+``pol_angle_rad`` and ``pol_efficiency``.
+
+For the beam-convolved dipole, the effective beam of the detector behind
+the HWP is the one of :class:`.MuellerConvolver`,
+:math:`B_0 + B_1\cos 2\alpha + B_2\sin 2\alpha + B_3\cos 4\alpha + B_4\sin 4\alpha`.
+:meth:`.HWPBeamSParams.from_beam_alm` computes the S-parameters of the five
+beams :math:`B_k`, and the convolved dipole is the same combination of
+the five convolved dipoles. The polarizer is in the polarized components
+of the beam: a temperature-only beam is a detector that is not sensitive
+to polarization, which sees only the :math:`M_{II}` scaling. The coupling
+of the dipole to polarization is computed exactly
+(see :class:`.MuellerConvolver`, ``ell_shift_min``) and needs all the
+multipoles of the polarized beam: its ``lmax`` must resolve the beam.
+For :func:`.add_dipole`, pass ``HWPBeamSParams.from_beam_alm(beam_alm, mueller)``
+as ``s_params``, together with ``hwp_angle``.
+
 Methods of class simulation
 ---------------------------
 
