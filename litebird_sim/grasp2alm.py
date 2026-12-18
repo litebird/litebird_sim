@@ -25,6 +25,7 @@ from .units import Units
 from .utilities import resolve_nthreads
 
 REASON_DESCRIPTION = {
+    0: "The map is zero, and so is the solution",
     1: "Approximate solution found",
     2: "Approximate least-square solution found",
     3: "Too large condition number",
@@ -58,11 +59,14 @@ class BeamHealpixMap:
     def _check_reason(
         self, reason: int, iter_count: int, residual_norm: float, quality: float
     ) -> None:
+        # Reason 0 is returned for a map that is zero everywhere (e.g., the Q and U maps
+        # of an unpolarized beam): the solution, zero, is exact
         assert reason in (
+            0,
             1,
             2,
         ), (
-            f"pseudo_analysis failed, reason: {REASON_DESCRIPTION[reason]}, {iter_count=}, {residual_norm=}, {quality=}"
+            f"pseudo_analysis failed, reason: {REASON_DESCRIPTION.get(reason, reason)}, {iter_count=}, {residual_norm=}, {quality=}"
         )
 
     def to_alm(
@@ -122,7 +126,7 @@ class BeamHealpixMap:
             quality=quality,
         )
 
-        ducc0.sht.pseudo_analysis(
+        _, reason, iter_count, residual_norm, quality = ducc0.sht.pseudo_analysis(
             map=self.map[1:],
             alm=alm[1:, :],
             lmax=lmax,
@@ -200,6 +204,39 @@ def beam_mapmaker(
             output_map[i] /= hit_map[i]
         else:
             output_map[i] = np.nan
+
+
+def _fill_solitary_holes(
+    base: ducc0.healpix.Healpix_Base,
+    hit_map: npt.NDArray,
+    beam_map: npt.NDArray,
+    nthreads: int,
+) -> None:
+    """Give the pixels without samples whose neighbours all have samples the average
+    of their neighbours, in place
+
+    Such a pixel is a hole left by the spacing of the samples, inside the region they
+    cover. Pixels next to other pixels without samples (e.g., beyond the edge of the
+    grid) are left as they are (NaN). As no two filled pixels are neighbours, the
+    result does not depend on the order in which they are filled.
+    """
+    holes = np.flatnonzero(hit_map == 0)
+    if holes.size == 0:
+        return
+
+    # Healpix_Base.neighbors returns -1 where a pixel has only seven neighbours
+    neighbours = base.neighbors(holes, nthreads=nthreads)
+    exists = neighbours >= 0
+    safe_neighbours = np.where(exists, neighbours, 0)
+    solitary = np.all(~exists | (hit_map[safe_neighbours] > 0), axis=1)
+    if not np.any(solitary):
+        return
+
+    exists = exists[solitary]
+    values = beam_map[:, safe_neighbours[solitary]]
+    beam_map[:, holes[solitary]] = np.sum(
+        np.where(exists, values, 0.0), axis=2
+    ) / np.sum(exists, axis=1)
 
 
 @dataclass
@@ -330,6 +367,14 @@ class BeamStokesPolar:
     ) -> BeamHealpixMap:
         """Convert the :class:`.BeamPolar` to a :class:`.BeamMap`.
 
+        The samples are binned in the pixels of the map. If they are not in the polar
+        basis (``polar_basis_flag`` is ``False``), :math:`Q` and :math:`U` are binned in
+        the basis of the samples and then rotated into the polar basis at the centre of
+        each pixel, so the map is always in the polar basis. A pixel without samples
+        whose neighbours all have samples (a hole left by the spacing of the samples)
+        gets the average of its neighbours; the other pixels without samples get
+        ``unseen_pixel_value``.
+
         Args:
             nside (`int`): The nside parameter for the HEALPix map. If you are sampling the
                 sphere using a roughly uniform coverage (which means you are *not* using
@@ -352,34 +397,45 @@ class BeamStokesPolar:
         base = ducc0.healpix.Healpix_Base(nside, "RING")
         npix = HealpixMap.nside_to_npix(nside)
 
-        # Convert Q and U from Ludwig’s third definition into θ/φ coordinates
-        if not self.polar_basis_flag:
-            beam_polar = self.convert_to_polar_basis()
-        else:
-            beam_polar = self
+        # Q and U are binned in the basis of the samples and then rotated into the polar
+        # basis at the centre of each pixel. Rotating the samples before binning them
+        # would average, in the pixels close to the pole, samples whose polar bases differ
+        # by large angles: there Q and U turn with 2φ in the polar basis, while they vary
+        # smoothly in Ludwig's third definition.
+        rotate = (not self.polar_basis_flag) and nstokes >= 2
+        num_of_binned_stokes = max(nstokes, 3) if rotate else nstokes
 
         # Build the Stokes maps
         nthreads = resolve_nthreads(nthreads)
         pixel_indexes = base.ang2pix(self.theta_phi_values_rad, nthreads=nthreads)
-        beam_map = np.empty((nstokes, npix), dtype=float)
+        beam_map = np.empty((num_of_binned_stokes, npix), dtype=float)
         hit_map = np.empty(npix, dtype=int)
-        for stokes_idx in range(nstokes):
-            cur_stokes = beam_polar.stokes[stokes_idx, :]
+        for stokes_idx in range(num_of_binned_stokes):
+            cur_stokes = self.stokes[stokes_idx, :]
             if np.any(np.isnan(cur_stokes)):
                 raise ValueError(
                     f"NaN values in Stokes parameters at {np.arange(cur_stokes.size)[np.isnan(cur_stokes)]=}"
                 )
-            cur_map = beam_map[stokes_idx, :]
             beam_mapmaker(
                 pixidx=pixel_indexes,
-                values=self.stokes[stokes_idx, :],
-                output_map=cur_map,
+                values=cur_stokes,
+                output_map=beam_map[stokes_idx, :],
                 hit_map=hit_map,
             )
 
-            # TODO: it would be nice to fill solitary NaN pixels with the average of their neighbours,
-            #       before filling everything with `unseen_pixel_value`…
-            cur_map[np.isnan(cur_map)] = unseen_pixel_value
+        # Fill the holes left by the spacing of the samples, in the basis of the
+        # samples (before the rotation, for the same reason as the binning)
+        _fill_solitary_holes(base, hit_map, beam_map, nthreads)
+
+        if rotate:
+            # Unseen pixels are still NaN here, and they stay NaN after the rotation
+            pixel_centres = base.pix2ang(np.arange(npix), nthreads=nthreads)
+            _to_polar_basis(pixel_centres, beam_map)
+
+        if num_of_binned_stokes != nstokes:
+            beam_map = beam_map[:nstokes, :].copy()
+
+        beam_map[np.isnan(beam_map)] = unseen_pixel_value
 
         return BeamHealpixMap(beam_map)
 
@@ -388,16 +444,32 @@ class BeamStokesPolar:
 def _build_thetaphi_values_for_spherical_coordinates(
     theta_values_rad: npt.NDArray, phi_values_rad: npt.NDArray, result: npt.NDArray
 ) -> None:
+    # The samples run over φ for each θ, as in `_build_thetaphi_values_for_az_el_coordinates`
+    # (over the x coordinate for each y): this is the order of `amp.transpose().flatten()`
+    # in `BeamGrid.to_polar` and `BeamCut.to_polar`, where `amp` has shape (…, n_phi, n_theta).
     n_theta = len(theta_values_rad)
     n_phi = len(phi_values_rad)
 
     assert result.shape == (n_theta * n_phi, 2)
 
     i = 0
-    for phi_idx in range(n_phi):
-        for theta_idx in range(n_theta):
-            result[i, 0] = theta_values_rad[theta_idx]
-            result[i, 1] = phi_values_rad[phi_idx]
+    for theta_idx in range(n_theta):
+        for phi_idx in range(n_phi):
+            cur_theta = theta_values_rad[theta_idx]
+            cur_phi = phi_values_rad[phi_idx]
+
+            # GRASP cuts and grids can run over negative values of θ
+            # (e.g., from -θ_max to θ_max): the point (-θ, φ) is (θ, φ + π)
+            if cur_theta < 0.0:
+                cur_theta = -cur_theta
+                cur_phi += np.pi
+
+            # This ensures that all φ angles are in [0, 2π)
+            # (it is required by some Ducc functions)
+            cur_phi = cur_phi % (2 * np.pi)
+
+            result[i, 0] = cur_theta
+            result[i, 1] = cur_phi
             i += 1
 
 
@@ -457,7 +529,9 @@ class BeamGrid:
         ny (`int`): Number of steps for the y-coordinate
         frequency (`float`): Value of the frequency.
         frequency_unit (`str`): Measurement unit for ``frequency``.
-        amp (`numpy.ndarray` | None): 2D array of complex amplitudes [:math:`\\theta`, :math:`\\phi`].
+        amp (`numpy.ndarray` | None): Complex amplitudes, with shape
+            ``(num_of_components, nx, ny)``. For a θ-φ grid (``igrid==7``), x is
+            :math:`\\phi` and y is :math:`\\theta`.
     """
 
     def __init__(self, file_obj: typing.TextIO):
@@ -629,7 +703,7 @@ class BeamGrid:
             self.field_component_type
             == SphericalFarFieldDecomposition.ICOMP_POWER_AND_RATIO
         ):
-            co = self.amp[1, :-1, :].flatten()
+            co = self.amp[1, :, :].transpose().flatten()
             mod_co_squared = np.abs(co) ** 2
             beam_polar.stokes[0, :] = mod_co_squared
             beam_polar.stokes[1, :] = 0.0
@@ -760,7 +834,7 @@ class BeamCut:
         )
 
         # Allocate a 3D grid for the data from all the cuts, with this shape:
-        # (2, θ_steps, φ_steps)
+        # (2, φ_steps, θ_steps)
         self.amp = np.empty(
             shape=(self.ncomp, self.num_of_phi_cuts, self.n_theta), dtype=np.complex128
         )
@@ -816,9 +890,9 @@ class BeamCut:
         else:
             raise ValueError(f"{copol_axis=} can only be 'x' or 'y'")
 
-        # As self.amp makes θ vary faster than φ by putting it in the last (rightmost) rank,
-        # transposing and flattening it will make sure that the θ angle keeps varying faster
-        # than φ, which is what the GRASP .cut format assumes.
+        # self.amp has shape (2, n_phi, n_theta): transposing and flattening it makes φ vary
+        # faster than θ, which is the order of the coordinates built below by
+        # `_build_thetaphi_values_for_spherical_coordinates`.
         co = self.amp[0, :, :].transpose().flatten()
         cx = self.amp[1, :, :].transpose().flatten()
 
