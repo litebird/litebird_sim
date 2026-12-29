@@ -13,6 +13,17 @@ def load_test_imo():
     return lbs.Imo(flatfile_location=curpath / "test_imo")
 
 
+def test_imo_without_config_file(tmp_path, monkeypatch, caplog):
+    # Without imo.toml, Imo() warns and falls back to the bundled PTEP IMO
+    monkeypatch.setattr("litebird_sim.imo.imo.CONFIG_FILE_PATH", tmp_path / "imo.toml")
+
+    with caplog.at_level("WARNING", logger="litebird_sim.imo.imo"):
+        imo = lbs.Imo()
+
+    assert "python -m litebird_sim.install_imo" in caplog.text
+    assert imo.query("/releases/vPTEP/satellite/scanning_parameters/") is not None
+
+
 def test_imo_key_errors():
     imo = load_test_imo()
 
