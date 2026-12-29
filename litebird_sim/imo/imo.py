@@ -28,13 +28,14 @@ class Imo:
     ):
         self.imoobject = None
         if (not flatfile_location) and (not url):
-            # Try to load the configuration file
+            # The PTEP IMO is bundled with the package, so it is available
+            # even if there is no configuration file
+            self.imoobject = LocalInsDb(str(PTEP_IMO_LOCATION))
 
+            # Try to load the configuration file
             try:
                 with CONFIG_FILE_PATH.open("rt") as inpf:
                     config = tomlkit.loads("".join(inpf.readlines()))
-
-                self.imoobject = LocalInsDb(str(PTEP_IMO_LOCATION))
 
                 if load_defaults:
                     repositories = config["repositories"]
@@ -46,10 +47,11 @@ class Imo:
                         self.imoobject.merge(LocalInsDb(cur_location))
 
             except FileNotFoundError:
-                log.warning('IMO config file "%s" not found.', str(CONFIG_FILE_PATH))
                 log.warning(
-                    "Have you run the initial setup procedure ",
+                    'IMO config file "%s" not found, using the default PTEP IMO. '
+                    "Have you run the initial setup procedure "
                     "(python -m litebird_sim.install_imo)?",
+                    str(CONFIG_FILE_PATH),
                 )
             except tomlkit.exceptions.NonExistentKey:
                 log.warning('no repositories in file "%s"', str(CONFIG_FILE_PATH))
