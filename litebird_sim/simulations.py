@@ -64,6 +64,7 @@ from .mapmaking import (
     make_sanepic_gls_map,
     estimate_sanepic_noise,
     compute_sanepic_beam_templates,
+    compute_sanepic_hwpss_templates,
     make_destriped_map,
     make_h_maps,
     make_pair_differenced_map,
@@ -3363,6 +3364,28 @@ class Simulation:
             pointings_dtype=pointings_dtype,
             nthreads=nthreads,
             comm=self.mpi_comm,
+        )
+
+    @_profile
+    def compute_sanepic_hwpss_templates(
+        self,
+        harmonics: tuple[int, ...] = (1, 2, 3, 4),
+        period_s: float = np.inf,
+        drift: bool = True,
+        mask=None,
+    ) -> dict:
+        """Templates of the HWP synchronous signal for the pysanepic
+        map-maker, stored as TOD components of the observations.
+
+        For details, see the low-level interface :func:`.compute_sanepic_hwpss_templates`.
+        """
+        return compute_sanepic_hwpss_templates(
+            observations=self.observations,
+            hwp=self.hwp,
+            harmonics=harmonics,
+            period_s=period_s,
+            drift=drift,
+            mask=mask,
         )
 
     @_profile

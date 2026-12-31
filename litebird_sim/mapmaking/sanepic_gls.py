@@ -338,7 +338,7 @@ def make_sanepic_gls_map(
         per detector ``(n_detectors, n_samples)`` (e.g. ``"local_flags"``) or
         common to all detectors ``(n_samples,)`` (e.g. ``"global_flags"``):
         samples with a nonzero flag in any of them are excluded from the maps
-        (see ``flag_method`` and ``split_gap_s`` in ``pysanepic.GLSParameters``).
+        (see ``gaps`` and ``split_gap_s`` in ``pysanepic.GLSParameters``).
         By default no sample is excluded.
     flag_mask : int, optional
         Bits of the flags that exclude a sample (e.g. ``FLAG_PLANET``); by
@@ -395,8 +395,9 @@ def make_sanepic_gls_map(
         the foregrounds, the derivative with respect to frequency at the
         frequency of the foregrounds in `sky_model`); one without ``sky`` is
         the TOD component of the observations with its name (e.g. a
-        thermometer reading, or the beam templates of
-        :func:`.compute_sanepic_beam_templates`, which returns their
+        thermometer reading, or the templates of
+        :func:`.compute_sanepic_beam_templates` and
+        :func:`.compute_sanepic_hwpss_templates`, which return their
         ``Template`` objects). Needs pysanepic 0.6.0 or later.
     template_covariance : bool, optional
         Also compute the covariance of the amplitudes per detector and common
@@ -497,8 +498,9 @@ def make_sanepic_gls_map(
         if any(not hasattr(obs, k) for obs in obs_list):
             raise ValueError(
                 f"template '{k}' has no sky: the observations need a TOD "
-                f"component '{k}' (for the beam templates, call "
-                "compute_sanepic_beam_templates first)"
+                f"component '{k}' (for the beam and HWPSS templates, call "
+                "compute_sanepic_beam_templates or "
+                "compute_sanepic_hwpss_templates first)"
             )
     data = _detector_data(
         pysanepic,
@@ -683,6 +685,94 @@ def compute_sanepic_beam_templates(
             ell_plus=pysanepic.Template(sum_zero=not has_hwp),
             ell_cross=pysanepic.Template(sum_zero=not has_hwp),
         )
+    return templates
+
+
+def compute_sanepic_hwpss_templates(
+    observations,
+    hwp: HWP | None = None,
+    harmonics: tuple[int, ...] = (1, 2, 3, 4),
+    period_s: float = np.inf,
+    drift: bool = True,
+    mask: npt.NDArray | None = None,
+) -> dict:
+    """
+    Templates of the HWP synchronous signal (HWPSS) for
+    :func:`.make_sanepic_gls_map`, as TOD components of the observations.
+
+    With χ the HWP angle, the HWPSS of each detector is modelled in each
+    period of `period_s` seconds as the sum over the `harmonics` n of
+    ``(A_n + x C_n) cos(nχ) + (B_n + x D_n) sin(nχ)``, with x going linearly
+    from -1 to 1 over the period. The waves (``pysanepic.hwpss_tods``) are
+    stored in each observation as ``hwpss{n}_cos``, ``hwpss{n}_sin`` and, with
+    `drift`, ``hwpss{n}_cos_drift``, ``hwpss{n}_sin_drift``; the map-maker
+    fits their amplitudes A, B, C, D together with the maps.
+
+    Call this function before :func:`.make_sanepic_gls_map`, with the same
+    observations and `hwp`, and pass the returned dict as (part of) its
+    ``templates``, with the keys unchanged. Call it again if the HWP changes.
+
+    The waves are the same for all the detectors of an observation: the
+    components are read-only views ``(n_detectors, n_samples)`` of one array
+    ``(n_samples,)`` each. Delete them when no longer needed.
+
+    Parameters
+    ----------
+    observations : Observation | list[Observation]
+        Observations to use
+    hwp : HWP, optional
+        An instance of :class:`.HWP`; by default the one in the observations
+    harmonics : tuple[int, ...], optional
+        Harmonics of the HWP angle, by default (1, 2, 3, 4). The polarization
+        of the sky is modulated at the fourth.
+    period_s : float, optional
+        Duration of the periods [s], counted from the first sample of each
+        observation; by default one period per observation
+    drift : bool, optional
+        Let the amplitudes drift linearly in each period, by default True
+    mask : np.ndarray, optional
+        HEALPix map (nside and coordinates of the output maps), True for the
+        pixels where the templates are fitted; by default all of them or,
+        with calibration, those of the mask of the gains
+
+    Returns
+    -------
+    dict
+        ``{name: pysanepic.Template}`` for the ``templates`` of
+        :func:`.make_sanepic_gls_map`. The fitted amplitudes are in
+        ``MapResult.templates[name]``: one array per detector and observation
+        of this process, with one value per period. Needs pysanepic 0.7.0 or
+        later.
+    """
+    pysanepic = _import_pysanepic("hwpss_tods", "0.7.0")
+    obs_angles = [
+        (obs, ptg.hwp_angle)
+        for obs, ptg in observation_pointings(observations, hwp=hwp)
+    ]
+    if any(hwp_angle is None for _, hwp_angle in obs_angles):
+        raise ValueError(
+            "compute_sanepic_hwpss_templates: the observations have no HWP angle"
+        )
+    # The templates do not depend on the data: the same on every MPI process
+    _, templates = pysanepic.hwpss_templates(
+        [], harmonics=harmonics, period_s=period_s, drift=drift, mask=mask
+    )
+    noise = pysanepic.OneOverFNoise(net_ukrts=1.0)  # not used
+    for obs, hwp_angle in obs_angles:
+        zeros = np.zeros(obs.n_samples_process, dtype=np.int32)
+        # Only the HWP angle and the sampling rate matter here
+        d = pysanepic.DetectorData(
+            tod=zeros,
+            pointing=pysanepic.Pointing(pix=zeros, nside=1, psi=zeros, coordinates="G"),
+            hwp_angle=hwp_angle,
+            sampling_rate_hz=obs.sampling_rate_hz,
+            noise=noise,
+        )
+        tods = pysanepic.hwpss_tods(
+            d, harmonics=harmonics, period_s=period_s, drift=drift
+        )
+        for k, v in tods.items():
+            setattr(obs, k, np.broadcast_to(v, (obs.n_detectors, v.size)))
     return templates
 
 
