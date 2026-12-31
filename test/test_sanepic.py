@@ -203,6 +203,64 @@ def test_sanepic_flags(monkeypatch):
     assert [list(np.flatnonzero(f)) for f in seen] == [[], [3]]
 
 
+def test_sanepic_gaps():
+    # The gap treatments of pysanepic >= 0.7.0 work through the wrapper, with
+    # flags and padding, and the report has the filling of the margins
+    if not hasattr(pysanepic, "Gaps"):
+        pytest.skip("pysanepic without Gaps")
+    sim = lbs.Simulation(
+        start_time=0, duration_s=86400.0, random_seed=2, mpi_comm=lbs.MPI_COMM_WORLD
+    )
+    sim.set_instrument(lbs.InstrumentInfo(name="instr", spin_boresight_angle_rad=0.87))
+    sim.create_observations(
+        detectors=[
+            lbs.DetectorInfo(
+                name=n, sampling_rate_hz=1.0, net_ukrts=50.0, fknee_mhz=20.0
+            )
+            for n in ("a", "b")
+        ],
+        n_blocks_time=lbs.MPI_COMM_WORLD.size,
+        split_list_over_processes=False,
+    )
+    sim.set_scanning_strategy(
+        lbs.SpinningScanningStrategy(
+            spin_sun_angle_rad=0.785, precession_rate_hz=1e-4, spin_rate_hz=1e-3
+        )
+    )
+    sim.set_hwp(lbs.IdealHWP(ang_speed_radpsec=0.1))
+    sim.prepare_pointings()
+    sky = np.array([1e-4, 2e-5, -1e-5])[:, None] * np.ones(hp.nside2npix(8))
+    sim.fill_tods(
+        maps=lbs.HealpixMap(
+            values=sky, nside=8, coordinates=lbs.CoordinateSystem.Galactic
+        ),
+        append_to_report=False,
+    )
+    for obs in sim.observations:
+        obs.global_flags = np.zeros(obs.n_samples_process, dtype=np.uint8)
+        obs.global_flags[1000:1050] = 1
+        obs.tod[:, 1000:1050] = 1.0  # must not reach the maps
+
+    for gaps in (
+        pysanepic.Gaps(),
+        pysanepic.Gaps(unknowns="offset"),
+        pysanepic.Gaps(margin_fill="conditional_mean", refill_iterations=2),
+    ):
+        result = sim.make_sanepic_gls_map(
+            nside=8,
+            params=pysanepic.GLSParameters(chunk_s=14400.0, pad_s=600.0, gaps=gaps),
+            flags="global_flags",
+        )
+        assert result.converged
+        good = result.maps[1] != hp.UNSEEN
+        assert good.any()
+        np.testing.assert_allclose(
+            result.maps[:, good], sky[:, good], rtol=0, atol=1e-8
+        )
+        if sim.mpi_comm.rank == 0:
+            assert f"padding 600.0 s (`{gaps.margin_fill}`)" in sim.report
+
+
 def test_sanepic_noise_estimation():
     # Spectra estimated from the residual of a first map, per detector name,
     # and passed back to make_sanepic_gls_map
@@ -706,6 +764,100 @@ def test_sanepic_beam_templates():
         sim.make_sanepic_gls_map(
             nside=8, params=params, sky_model=sky, templates=templates
         )
+
+
+def test_sanepic_hwpss_templates():
+    # A drifting HWPSS much larger than the sky is fitted with the maps: its
+    # amplitudes and the maps are recovered; estimate_sanepic_noise works on
+    # the result
+    if not hasattr(pysanepic, "hwpss_tods"):
+        pytest.skip("pysanepic without HWPSS templates")
+    # n_samples: of each observation of a process
+    n_samples, n_periods, fs = 24000 // lbs.MPI_COMM_WORLD.size, 2, 1.0
+    sim = lbs.Simulation(
+        start_time=0,
+        duration_s=2 * n_samples * lbs.MPI_COMM_WORLD.size / fs,
+        random_seed=2,
+        mpi_comm=lbs.MPI_COMM_WORLD,
+    )
+    sim.set_instrument(lbs.InstrumentInfo(name="instr", spin_boresight_angle_rad=0.87))
+    sim.create_observations(
+        detectors=[
+            lbs.DetectorInfo(
+                name=n,
+                sampling_rate_hz=fs,
+                net_ukrts=50.0,
+                fknee_mhz=20.0,
+                pol_angle_rad=a,
+            )
+            for n, a in (("a", 0.0), ("b", np.pi / 4))
+        ],
+        num_of_obs_per_detector=2,
+        n_blocks_time=lbs.MPI_COMM_WORLD.size,
+        split_list_over_processes=False,
+    )
+    sim.set_scanning_strategy(
+        lbs.SpinningScanningStrategy(
+            spin_sun_angle_rad=0.785, precession_rate_hz=1e-4, spin_rate_hz=1e-3
+        )
+    )
+    sim.prepare_pointings()
+    if sim.observations:
+        with pytest.raises(ValueError, match="no HWP angle"):
+            sim.compute_sanepic_hwpss_templates()
+    sim.set_hwp(lbs.IdealHWP(ang_speed_radpsec=0.77))
+    sim.prepare_pointings()
+    sky = np.array([1e-4, 2e-5, -1e-5])[:, None] * np.ones(hp.nside2npix(8))
+    sim.fill_tods(
+        maps=lbs.HealpixMap(
+            values=sky, nside=8, coordinates=lbs.CoordinateSystem.Galactic
+        ),
+        append_to_report=False,
+    )
+
+    # HWPSS: amps[observation][detector, period, harmonic, (A, B, C, D)]
+    harmonics, period = (2, 4), n_samples // n_periods
+    x = np.tile(np.linspace(-1, 1, period), n_periods)
+    rng = np.random.default_rng(3)
+    amps = []
+    for obs in sim.observations:
+        chi = obs.get_hwp_angle()
+        assert chi is not None
+        amps.append(rng.normal(0, 1e-2, (2, n_periods, len(harmonics), 4)))
+        for i in range(2):
+            for h, n in enumerate(harmonics):
+                A, B, C, D = np.repeat(amps[-1][i, :, h], period, axis=0).T
+                obs.tod[i] += (A + x * C) * np.cos(n * chi)
+                obs.tod[i] += (B + x * D) * np.sin(n * chi)
+
+    templates = sim.compute_sanepic_hwpss_templates(
+        harmonics=harmonics, period_s=period / fs
+    )
+    assert len(templates) == 8
+    for obs in sim.observations:
+        assert obs.hwpss2_cos.shape == obs.tod.shape
+    result = sim.make_sanepic_gls_map(
+        nside=8,
+        params=pysanepic.GLSParameters(
+            chunk_s=n_samples / fs, tol=1e-24, template_dtype=np.float64
+        ),
+        templates=templates,
+        append_to_report=False,
+    )
+    assert result.converged
+    expected = [a[i] for a in amps for i in range(2)]
+    for h, n in enumerate(harmonics):
+        for j, k in enumerate(("cos", "sin", "cos_drift", "sin_drift")):
+            fitted = result.templates[f"hwpss{n}_{k}"]
+            assert len(fitted) == len(expected)
+            for got, true in zip(fitted, expected):
+                np.testing.assert_allclose(got, true[:, h, j], rtol=0, atol=1e-7)
+    good = result.maps[1] != hp.UNSEEN
+    assert good.any()
+    np.testing.assert_allclose(result.maps[:, good], sky[:, good], rtol=0, atol=1e-7)
+
+    noise = sim.estimate_sanepic_noise(result, chunk_s=n_samples / fs, nbins=10)
+    assert sorted(noise) == ["a", "b"]
 
 
 def test_sanepic_subpixel_order():

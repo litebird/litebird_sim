@@ -883,7 +883,25 @@ Flagged samples are excluded with ``flags``, the names of the
 nonzero means excluded, or only the bits in ``flag_mask``, as in
 :func:`.make_binned_map`). pysanepic fits them with unknowns of their own, so
 that the maps are the exact GLS solution without them; long gaps split the
-chunks (``flag_method`` and ``split_gap_s`` in ``GLSParameters``).
+chunks (``split_gap_s`` in ``GLSParameters``). Other treatments of the flagged
+samples and of the padding margins are chosen with ``GLSParameters.gaps``, a
+``pysanepic.Gaps`` (pysanepic 0.7.0 or later; it replaces ``flag_method`` and
+``pad_fill``, see the changelog of pysanepic for the correspondence):
+
+.. code-block:: python
+
+  from pysanepic import Gaps, GLSParameters, Polynomial
+
+  GLSParameters(gaps=Gaps())                         # default: one unknown per flagged sample
+  GLSParameters(gaps=Gaps(unknowns="offset"))        # one offset per run of flagged samples
+  GLSParameters(gaps=Gaps(unknowns=Polynomial()))    # a polynomial per run
+  # steep 1/f noise: margins filled with the conditional mean of the noise, and
+  # two more solves to remove the bias of the fill (not with calibration,
+  # sky_model, templates or subpixel_order)
+  GLSParameters(
+      pad_s=4 * 3600.0,
+      gaps=Gaps(margin_fill="conditional_mean", refill_iterations=2),
+  )
 
 When the noise spectra are not known, :func:`.estimate_sanepic_noise` (or
 :meth:`.Simulation.estimate_sanepic_noise`) estimates them from the residual
@@ -1072,6 +1090,33 @@ temperature into Q/U exactly as a polarization map); with an HWP they are
 free. See the pysanepic documentation for what the amplitudes are and how
 they are computed.
 
+The HWP synchronous signal (HWPSS) is fitted with
+:meth:`.Simulation.compute_sanepic_hwpss_templates` (or
+:func:`.compute_sanepic_hwpss_templates`; pysanepic 0.7.0 or later): cosines
+and sines of the harmonics of the HWP angle χ, with amplitudes per detector
+and period that drift linearly in each period. As for the beams, the waves are
+stored as TOD components of the observations, and the dict returned goes in
+``templates`` with its keys unchanged:
+
+.. code-block:: python
+
+  templates = sim.compute_sanepic_hwpss_templates(harmonics=(1, 2, 4), period_s=86400.0)
+  result = sim.make_sanepic_gls_map(nside=nside, params=params, templates=templates)
+  result.templates["hwpss2_cos"]  # one array per detector and observation, one value per period
+  result.templates["hwpss2_cos_drift"]  # change from the middle to the end of each period
+
+  for obs in sim.observations:   # free the memory of the components
+      for name in templates:
+          delattr(obs, name)
+
+Harmonic 4 is also that of the polarization of the sky: the two are separated
+by the variation of ψ, so ``period_s`` must be much longer than one spin.
+
+The components are shared by the detectors of an observation, but pysanepic
+keeps its own copy of each template for each detector (4 bytes per sample with
+the default ``GLSParameters.template_dtype``): 16 templates with the default
+four harmonics and drifts, so ask only for the harmonics that are needed.
+
 To keep the solar dipole in the maps, put only the orbital dipole in the
 component (an orbit with ``solar_velocity_km_s=0``) and the solar dipole in
 ``sky_model`` as alm, so that its gradient within the pixels is modelled.
@@ -1130,11 +1175,18 @@ to pysanepic:
        duration [s]. Since :func:`.add_noise_to_observations` generates
        the noise of each :class:`.Observation` independently, chunks as
        long as the observations are the natural choice.
-   * - ``pad_s``, ``pad_fill``
-     - 0, ``"zeros"``
+   * - ``pad_s``
+     - 0
      - Extend each chunk on both sides before the FFT (SANEPIC's
        "inpaint"), to reduce the effects of its wrap-around; useful only
-       with a steep 1/f noise.
+       with a steep 1/f noise. ``gaps.margin_fill`` is what the margins hold.
+   * - ``gaps``
+     - ``Gaps()``
+     - The treatment of the flagged samples and of the padding margins
+       (``pysanepic.Gaps``, see above).
+   * - ``split_gap_s``
+     - 300
+     - Runs of flagged samples at least this long [s] split the chunk.
    * - ``pol``
      - ``True``
      - Solve for I/Q/U (``True``) or I only.

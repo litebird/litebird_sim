@@ -5,6 +5,7 @@ from .h_maps import HMapsResult, make_h_maps, load_h_maps_from_file
 from .brahmap_gls import make_brahmap_gls_map
 from .sanepic_gls import (
     compute_sanepic_beam_templates,
+    compute_sanepic_hwpss_templates,
     estimate_sanepic_noise,
     make_sanepic_gls_map,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "make_sanepic_gls_map",
     "estimate_sanepic_noise",
     "compute_sanepic_beam_templates",
+    "compute_sanepic_hwpss_templates",
     # destriper.py
     "DestriperParameters",
     "DestriperResult",

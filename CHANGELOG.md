@@ -1,5 +1,9 @@
 # HEAD
 
+-   `compute_sanepic_hwpss_templates` (and `Simulation.compute_sanepic_hwpss_templates`) computes the templates of the HWP synchronous signal for `make_sanepic_gls_map`: cosines and sines of the harmonics of the HWP angle, stored as TOD components of the observations, with amplitudes per detector and period that can drift linearly. Needs pysanepic 0.7.0 or later. Reference PR: [#694](https://github.com/litebird/litebird_sim/pull/694).
+
+-   Support pysanepic 0.7.0, now the recommended version: the report of `Simulation.make_sanepic_gls_map` reads the filling of the padding margins from `GLSParameters.gaps`, and the docs describe `pysanepic.Gaps`, which replaces `flag_method` and `pad_fill` (removed in pysanepic 0.7.0: scripts that set them in `GLSParameters` must be updated). Reference PR: [#694](https://github.com/litebird/litebird_sim/pull/694).
+
 -   `Imo()` uses the bundled PTEP IMO when `~/.config/litebird_imo/imo.toml` is missing, instead of raising `ValueError`, and the warning about the missing file is no longer malformed.
 
 -   The dipole goes through a non-ideal HWP: `add_dipole_to_observations` and `Simulation.add_dipole` (new argument `hwp`) scale it by M_II and leak it into polarization through M_QI, M_UI (a 2f signal). The pencil-beam dipole uses the bolometric equation of `scan_map_in_observations` (`add_dipole` takes `hwp_angle`, `mueller_hwp`, `pol_angle_rad`, `pol_efficiency`); the convolved one uses the S-parameters of the effective beams of `MuellerConvolver` (new class `HWPBeamSParams`). An ideal HWP does not affect the dipole. `Observation.set_hwp` accepts a `NonIdealHWP` without harmonic expansion when `mueller_hwp` is a 4×4 matrix, as `scan_map_in_observations` expects (it required a single wrapped matrix). Reference issue: [#684](https://github.com/litebird/litebird_sim/issues/684).
