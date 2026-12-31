@@ -2,7 +2,7 @@
 
 -   `compute_sanepic_hwpss_templates` (and `Simulation.compute_sanepic_hwpss_templates`) computes the templates of the HWP synchronous signal for `make_sanepic_gls_map`: cosines and sines of the harmonics of the HWP angle, stored as TOD components of the observations, with amplitudes per detector and period that can drift linearly. Needs pysanepic 0.7.0 or later. Reference PR: [#694](https://github.com/litebird/litebird_sim/pull/694).
 
--   Support pysanepic 0.7.0, now the recommended version: the report of `Simulation.make_sanepic_gls_map` reads the filling of the padding margins from `GLSParameters.gaps`, and the docs describe `pysanepic.Gaps`, which replaces `flag_method` and `pad_fill` (removed in pysanepic 0.7.0: scripts that set them in `GLSParameters` must be updated). Reference PR: [#694](https://github.com/litebird/litebird_sim/pull/694).
+-   Support pysanepic 0.7.1, now the recommended version: the report of `Simulation.make_sanepic_gls_map` reads the filling of the padding margins from `GLSParameters.gaps`, and the docs describe `pysanepic.Gaps`, which replaces `flag_method` and `pad_fill` (removed in pysanepic 0.7.0: scripts that set them in `GLSParameters` must be updated), `GLSParameters.stokes`, which replaces `pol` (removed in 0.7.1), and the Q/U-only maps for data with a rotating HWP. Reference PR: [#694](https://github.com/litebird/litebird_sim/pull/694).
 
 -   `Imo()` uses the bundled PTEP IMO when `~/.config/litebird_imo/imo.toml` is missing, instead of raising `ValueError`, and the warning about the missing file is no longer malformed.
 

@@ -261,6 +261,66 @@ def test_sanepic_gaps():
             assert f"padding 600.0 s (`{gaps.margin_fill}`)" in sim.report
 
 
+def test_sanepic_qu_only():
+    # Q/U-only maps with a rotating HWP, with HighPassNoise passed as `noise`:
+    # the intensity and a slow drift much larger than Q/U do not leak into them
+    if not hasattr(pysanepic, "HighPassNoise"):
+        pytest.skip("pysanepic without HighPassNoise")
+    f_hwp, size = 0.5, lbs.MPI_COMM_WORLD.size
+    sim = lbs.Simulation(
+        start_time=0,
+        duration_s=4 * 3600.0,
+        random_seed=2,
+        mpi_comm=lbs.MPI_COMM_WORLD,
+    )
+    sim.set_instrument(lbs.InstrumentInfo(name="instr", spin_boresight_angle_rad=0.87))
+    sim.create_observations(
+        detectors=[
+            lbs.DetectorInfo(
+                name=n, sampling_rate_hz=5.0, net_ukrts=50.0, pol_angle_rad=a
+            )
+            for n, a in (("a", 0.0), ("b", np.pi / 4))
+        ],
+        n_blocks_time=size,
+        split_list_over_processes=False,
+    )
+    sim.set_scanning_strategy(
+        lbs.SpinningScanningStrategy(
+            spin_sun_angle_rad=0.785, precession_rate_hz=1e-4, spin_rate_hz=1e-3
+        )
+    )
+    sim.set_hwp(lbs.IdealHWP(ang_speed_radpsec=2 * np.pi * f_hwp))
+    sim.prepare_pointings()
+    sky = np.array([1e-4, 2e-5, -1e-5])[:, None] * np.ones(hp.nside2npix(8))
+    sim.fill_tods(
+        maps=lbs.HealpixMap(
+            values=sky, nside=8, coordinates=lbs.CoordinateSystem.Galactic
+        ),
+        append_to_report=False,
+    )
+    for obs in sim.observations:
+        obs.tod += 5e-3 * np.linspace(-1, 1, obs.n_samples_process)
+    cutoff = 2 / 3 * f_hwp
+    noise = {
+        n: pysanepic.HighPassNoise(
+            noise=pysanepic.OneOverFNoise(net_ukrts=50.0), cutoff_hz=cutoff
+        )
+        for n in ("a", "b")
+    }
+    result = sim.make_sanepic_gls_map(
+        nside=8,
+        params=pysanepic.GLSParameters(stokes="QU", pad_s=4 / cutoff),
+        noise=noise,
+    )
+    assert result.converged
+    assert np.all(result.maps[0] == hp.UNSEEN)
+    good = result.maps[1] != hp.UNSEEN
+    assert good.any()
+    # What is left (2e-8 K) is the polarization of the few samples in pixels
+    # whose Q/U are not solved, not the intensity
+    np.testing.assert_allclose(result.maps[1:, good], sky[1:, good], rtol=0, atol=1e-7)
+
+
 def test_sanepic_noise_estimation():
     # Spectra estimated from the residual of a first map, per detector name,
     # and passed back to make_sanepic_gls_map

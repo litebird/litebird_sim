@@ -1117,6 +1117,41 @@ keeps its own copy of each template for each detector (4 bytes per sample with
 the default ``GLSParameters.template_dtype``): 16 templates with the default
 four harmonics and drifts, so ask only for the harmonics that are needed.
 
+With a rotating HWP the polarization is modulated around four times the HWP
+frequency, while the intensity, the dipole and the 1/f noise are at lower
+frequencies. ``GLSParameters(stokes="QU")`` (pysanepic 0.7.1 or later) solves
+for Q and U alone, with the noise of each detector wrapped in a
+``pysanepic.HighPassNoise``, whose weights are zero below a cutoff; pass it
+with ``noise``:
+
+.. code-block:: python
+
+  from pysanepic import GLSParameters, HighPassNoise, OneOverFNoise
+
+  cutoff_hz = 2 / 3 * hwp_frequency_hz
+  noise = {
+      det.name: HighPassNoise(
+          noise=OneOverFNoise(
+              net_ukrts=det.net_ukrts,
+              fknee_hz=det.fknee_mhz / 1e3,
+              alpha=det.alpha,
+              fmin_hz=det.fmin_hz,
+          ),
+          cutoff_hz=cutoff_hz,
+      )
+      for det in detectors
+  }
+  result = sim.make_sanepic_gls_map(
+      nside=nside,
+      params=GLSParameters(stokes="QU", pad_s=4 / cutoff_hz),
+      noise=noise,
+  )
+  q, u = result.maps[1:]  # result.maps[0] is healpy.UNSEEN
+
+I is not solved, so ``calibration``, ``sky_model`` and
+:func:`.estimate_sanepic_noise` cannot be used with these maps. See the
+pysanepic documentation for the choice of the cutoff and of ``pad_s``.
+
 To keep the solar dipole in the maps, put only the orbital dipole in the
 component (an orbit with ``solar_velocity_km_s=0``) and the solar dipole in
 ``sky_model`` as alm, so that its gradient within the pixels is modelled.
@@ -1187,9 +1222,10 @@ to pysanepic:
    * - ``split_gap_s``
      - 300
      - Runs of flagged samples at least this long [s] split the chunk.
-   * - ``pol``
-     - ``True``
-     - Solve for I/Q/U (``True``) or I only.
+   * - ``stokes``
+     - ``"IQU"``
+     - The maps to solve for: ``"IQU"``, ``"I"`` or ``"QU"`` (see above). It
+       replaces ``pol`` from pysanepic 0.7.1.
    * - ``preconditioner``
      - ``"block"``
      - ``"block"``: the inverse of the 3×3 I/Q/U block of each pixel;

@@ -191,7 +191,7 @@ optional dependencies above. Install it in the same environment as LBS:
 
 .. code-block:: text
 
-    pip install "pysanepic>=0.7.0"
+    pip install "pysanepic>=0.7.1"
 
 Version 0.3.0 is enough for the GLS maps; the estimation of the noise
 (:func:`.estimate_sanepic_noise`) and the correlated noise (``correlation``)
@@ -202,7 +202,8 @@ sub-pixel terms of I (``GLSParameters.subpixel_order``) need 0.6.4; the noise
 estimated from the residual of the whole fitted model (gains, dipole and
 templates) needs 0.6.5; the treatment of the missing samples with
 ``GLSParameters.gaps`` needs 0.7.0, which removed ``flag_method`` and
-``pad_fill``.
+``pad_fill``; the Q/U-only maps need 0.7.1, which replaced
+``GLSParameters.pol`` with ``stokes``.
 
 .. _maximize-performance:
 
